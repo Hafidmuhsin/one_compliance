@@ -2,12 +2,8 @@ import frappe
 from frappe.model.mapper import get_mapped_doc
 from one_compliance.one_compliance.utils import create_project_completion_todos, send_notification
 from frappe.email.doctype.notification.notification import get_context
-from one_compliance.one_compliance.doc_events.task import update_expected_dates_in_task
 from frappe.utils import *
-from one_compliance.one_compliance.doc_events.task import (
-	create_sales_order, get_rate_from_compliance_agreement,
-	update_expected_dates_in_task)
-from frappe.utils.user import get_users_with_role
+from one_compliance.one_compliance.doc_events.task import CustomTask
 from one_compliance.one_compliance.utils import add_custom as add_assign
 from frappe import _
 
@@ -65,7 +61,7 @@ def set_project_status(project, status, comment=None):
 		else:
 			frappe.db.set_value("Task", task.name, "hold", 0)
 			task_doc = frappe.get_doc('Task', task.name)
-			update_expected_dates_in_task(task_doc)
+			CustomTask.update_expected_dates_in_task(task_doc)
 	frappe.db.set_value("Project", project.name, "status", status)
 	if status == "Hold":
 		frappe.db.set_value("Project", project.name, "hold", 1)
@@ -101,8 +97,8 @@ def project_after_insert(doc, method):
 				rate = 0
 				if frappe.db.exists('Compliance Agreement', doc.compliance_agreement):
 					payment_terms = frappe.db.get_value('Compliance Agreement', doc.compliance_agreement,'default_payment_terms_template')
-					rate = get_rate_from_compliance_agreement(doc.compliance_agreement, doc.compliance_sub_category)
-				create_sales_order(doc, rate, sub_category_doc, payment_terms, submit=True)
+					rate = CustomTask.get_rate_from_compliance_agreement(doc.compliance_agreement, doc.compliance_sub_category)
+				CustomTask.create_sales_order(doc, rate, sub_category_doc, payment_terms, submit=True)
 
 @frappe.whitelist()
 def set_status_to_overdue():

@@ -1,15 +1,12 @@
 import frappe
-from erpnext.accounts.doctype.sales_invoice.sales_invoice import (
-	get_mode_of_payment_info,
-)
+from frappe import _
+from frappe.utils import today, add_days
+from frappe.model.naming import make_autoname
+
+from erpnext.projects.doctype.task.task import Task as ERPNextTask
+from erpnext.accounts.doctype.sales_invoice.sales_invoice import get_mode_of_payment_info
 from erpnext.accounts.party import get_party_account
-from frappe import _, throw
-from frappe.desk.form.assign_to import clear, close_all_assignments
 from frappe.email.doctype.notification.notification import get_context
-from frappe.utils import add_days, cstr, date_diff, flt, getdate
-from frappe.utils.data import format_date
-from frappe.utils.nestedset import NestedSet
-from erpnext.projects.doctype.task.task import check_if_child_exists, CircularReferenceError
 
 from one_compliance.one_compliance.utils import (
 	create_project_completion_todos,
@@ -18,655 +15,347 @@ from one_compliance.one_compliance.utils import (
 )
 
 
-class CustomTask(NestedSet):
-	# begin: auto-generated types
-	# This code is auto-generated. Do not modify anything in this block.
+class CustomTask(ERPNextTask):
+	"""
+	Custom Task extending ERPNext Task
+	All compliance-specific business logic merged here.
+	"""
 
-	from typing import TYPE_CHECKING
+	# -------------------------
+	# Naming
+	# -------------------------
+	def autoname(self):
+		if self.is_template:
+			series = frappe.db.get_single_value("Compliance Settings", "task_template_series")
+			if series:
+				self.name = make_autoname(series + ".#####")
+			else:
+				frappe.throw(_("Please set the Task Template Series in Compliance Settings"))
+		else:
+			pass
 
-	if TYPE_CHECKING:
-		from erpnext.projects.doctype.task_depends_on.task_depends_on import (
-			TaskDependsOn,
-		)
-		from frappe.types import DF
-
-		act_end_date: DF.Date | None
-		act_start_date: DF.Date | None
-		actual_time: DF.Float
-		closing_date: DF.Date | None
-		color: DF.Color | None
-		company: DF.Link | None
-		completed_by: DF.Link | None
-		completed_on: DF.Date | None
-		department: DF.Link | None
-		depends_on: DF.Table[TaskDependsOn]
-		depends_on_tasks: DF.Code | None
-		description: DF.TextEditor | None
-		duration: DF.Int
-		exp_end_date: DF.Date | None
-		exp_start_date: DF.Date | None
-		expected_time: DF.Float
-		is_group: DF.Check
-		is_milestone: DF.Check
-		is_template: DF.Check
-		issue: DF.Link | None
-		lft: DF.Int
-		old_parent: DF.Data | None
-		parent_task: DF.Link | None
-		priority: DF.Literal["Low", "Medium", "High", "Urgent"]
-		progress: DF.Percent
-		project: DF.Link | None
-		review_date: DF.Date | None
-		rgt: DF.Int
-		start: DF.Int
-		status: DF.Literal[
-			"Open", "Working", "Pending Review", "Overdue", "Template", "Completed", "Cancelled"
-		]
-		subject: DF.Data
-		task_weight: DF.Float
-		template_task: DF.Data | None
-		total_billing_amount: DF.Currency
-		total_costing_amount: DF.Currency
-		type: DF.Link | None
-	# end: auto-generated types
-
-	nsm_parent_field = "parent_task"
-
-	def get_customer_details(self):
-		cust = frappe.db.sql("select customer_name from `tabCustomer` where name=%s", self.customer)
-		if cust:
-			ret = {"customer_name": cust and cust[0][0] or ""}
-			return ret
-
+	# -------------------------
+	# Validation
+	# -------------------------
 	def validate(self):
-		self.validate_dates()
-		self.validate_progress()
-		self.validate_status()
-		self.update_depends_on()
-		self.validate_dependencies_for_template_task()
-		self.validate_completed_on()
-
-	def validate_dates(self):
-		self.validate_from_to_dates("exp_start_date", "exp_end_date")
-		self.validate_from_to_dates("act_start_date", "act_end_date")
-		self.validate_parent_expected_end_date()
-		self.validate_parent_project_dates()
-
-	def validate_parent_expected_end_date(self):
-		if not self.parent_task or not self.exp_end_date:
-			return
-
-		parent_exp_end_date = frappe.db.get_value("Task", self.parent_task, "exp_end_date")
-		if not parent_exp_end_date:
-			return
-
-		if getdate(self.exp_end_date) > getdate(parent_exp_end_date):
-			frappe.throw(
-				_(
-					"Expected End Date should be less than or equal to parent task's Expected End Date {0}."
-				).format(format_date(parent_exp_end_date)),
-				frappe.exceptions.InvalidDates,
-			)
-
-	def validate_parent_project_dates(self):
-		if not self.project or frappe.flags.in_test:
-			return
-
-		if project_end_date := frappe.db.get_value("Project", self.project, "expected_end_date"):
-			project_end_date = getdate(project_end_date)
-			for fieldname in ("exp_start_date", "exp_end_date", "act_start_date", "act_end_date"):
-				task_date = self.get(fieldname)
-				if task_date and date_diff(project_end_date, getdate(task_date)) < 0:
-					frappe.throw(
-						_("{0}'s {1} cannot be after {2}'s Expected End Date.").format(
-							frappe.bold(frappe.get_desk_link("Task", self.name)),
-							_(self.meta.get_label(fieldname)),
-							frappe.bold(frappe.get_desk_link("Project", self.project)),
-						),
-						frappe.exceptions.InvalidDates,
-					)
+		super().validate()
+		self.append_users_to_project()
+		if getattr(self, "hold", None) == 1:
+			self.status = "Hold"
 
 	def validate_status(self):
-		if self.is_template and self.status != "Template":
-			self.status = "Template"
-		if self.status != self.get_db_value("status") and self.status == "Completed":
-			for d in self.depends_on:
-				if frappe.db.get_single_value("Compliance Settings", "ignore_dependent_task_validation"):
-					frappe.db.set_value("Task", self.depends_on, "completed_on", self.completed_on)
-					frappe.db.set_value("Task", self.depends_on, "status", "Completed")
-				else:
-					if frappe.db.get_value("Task", d.task, "status") not in ("Completed", "Cancelled"):
-						frappe.throw(
-							_(
-								"Cannot complete task {0} as its dependant task {1} are not completed / cancelled."
-							).format(frappe.bold(self.name), frappe.bold(d.task))
-						)
+		super().validate_status()
+		if self.project and self.exp_end_date:
+			frappe.db.set_value("Project", self.project, "expected_end_date", self.exp_end_date)
 
-			close_all_assignments(self.doctype, self.name)
-
-	def validate_progress(self):
-		if flt(self.progress or 0) > 100:
-			frappe.throw(_("Progress % for a task cannot be more than 100."))
-
-		if self.status == "Completed":
-			self.progress = 100
-
-	def validate_dependencies_for_template_task(self):
-		if self.is_template:
-			self.validate_parent_template_task()
-			self.validate_depends_on_tasks()
-
-	def validate_parent_template_task(self):
-		if self.parent_task:
-			if not frappe.db.get_value("Task", self.parent_task, "is_template"):
-				parent_task_format = f"""<a href="#Form/Task/{self.parent_task}">{self.parent_task}</a>"""
-				frappe.throw(_("Parent Task {0} is not a Template Task").format(parent_task_format))
-
-	def validate_depends_on_tasks(self):
-		if self.depends_on:
-			for task in self.depends_on:
-				if not frappe.db.get_value("Task", task.task, "is_template"):
-					dependent_task_format = f"""<a href="#Form/Task/{task.task}">{task.task}</a>"""
-					frappe.throw(_("Dependent Task {0} is not a Template Task").format(dependent_task_format))
-
-	def validate_completed_on(self):
-		if self.completed_on and getdate(self.completed_on) > getdate():
-			frappe.throw(_("Completed On cannot be greater than Today"))
-
-	def update_depends_on(self):
-		depends_on_tasks = ""
-		for d in self.depends_on:
-			if d.task and d.task not in depends_on_tasks:
-				depends_on_tasks += d.task + ","
-		self.depends_on_tasks = depends_on_tasks
-
-	def update_nsm_model(self):
-		frappe.utils.nestedset.update_nsm(self)
-
+	# -------------------------
+	# On Update
+	# -------------------------
 	def on_update(self):
-		self.update_nsm_model()
-		self.check_recursion()
-		self.reschedule_dependent_tasks()
-		self.update_project()
-		self.unassign_todo()
-		self.populate_depends_on()
+		super().on_update()
+		self.set_task_time_line()
+		self.task_on_update()
+		self.subtask_on_update()
+		self.make_sales_invoice()
+		self.on_task_update()
 
-	def unassign_todo(self):
-		if self.status == "Completed":
-			close_all_assignments(self.doctype, self.name)
-		if self.status == "Cancelled":
-			clear(self.doctype, self.name)
+	# -------------------------
+	# After Insert
+	# -------------------------
+	def after_insert(self):
+		self.set_task_readiness_flow_on_creation()
 
-	def update_time_and_costing(self):
-		tl = frappe.db.sql(
-			"""select min(from_time) as start_date, max(to_time) as end_date,
-			sum(billing_amount) as total_billing_amount, sum(costing_amount) as total_costing_amount,
-			sum(hours) as time from `tabTimesheet Detail` where task = %s and docstatus=1""",
-			self.name,
-			as_dict=1,
-		)[0]
-		if self.status == "Open":
-			self.status = "Working"
-		self.total_costing_amount = tl.total_costing_amount
-		self.total_billing_amount = tl.total_billing_amount
-		self.actual_time = tl.time
-		self.act_start_date = tl.start_date
-		self.act_end_date = tl.end_date
+	# =========================================================
+	# Business logic
+	# =========================================================
+	def append_users_to_project(self):
+		if self.assigned_to and self.project and frappe.db.exists("Employee Group", self.assigned_to):
+			employee_group = frappe.get_cached_doc("Employee Group", self.assigned_to)
+			project_doc = frappe.get_doc("Project", self.project)
+			existing_users = {u.user for u in project_doc.users}
 
-	def update_project(self):
-		if self.project and not self.flags.from_project:
-			frappe.get_cached_doc("Project", self.project).update_project()
-
-	def check_recursion(self):
-		if self.flags.ignore_recursion_check:
-			return
-		check_list = [["task", "parent"], ["parent", "task"]]
-		for d in check_list:
-			task_list, count = [self.name], 0
-			while len(task_list) > count:
-				tasks = frappe.db.sql(
-					" select {} from `tabTask Depends On` where {} = {} ".format(d[0], d[1], "%s"),
-					cstr(task_list[count]),
-				)
-				count = count + 1
-				for b in tasks:
-					if b[0] == self.name:
-						frappe.throw(_("Circular Reference Error"), CircularReferenceError)
-					if b[0]:
-						task_list.append(b[0])
-
-				if count == 15:
-					break
-
-	def reschedule_dependent_tasks(self):
-		end_date = self.exp_end_date or self.act_end_date
-		if end_date:
-			for task_name in frappe.db.sql(
-				"""
-				select name from `tabTask` as parent
-				where parent.project = %(project)s
-					and parent.name in (
-						select parent from `tabTask Depends On` as child
-						where child.task = %(task)s and child.project = %(project)s)
-			""",
-				{"project": self.project, "task": self.name},
-				as_dict=1,
-			):
-				task = frappe.get_doc("Task", task_name.name)
-				if (
-					task.exp_start_date
-					and task.exp_end_date
-					and task.exp_start_date < getdate(end_date)
-					and task.status == "Open"
-				):
-					task_duration = date_diff(task.exp_end_date, task.exp_start_date)
-					task.exp_start_date = add_days(end_date, 1)
-					task.exp_end_date = add_days(task.exp_start_date, task_duration)
-					task.flags.ignore_recursion_check = True
-					task.save()
-
-	def has_webform_permission(self):
-		project_user = frappe.db.get_value(
-			"Project User", {"parent": self.project, "user": frappe.session.user}, "user"
-		)
-		if project_user:
-			return True
-
-	def populate_depends_on(self):
-		if self.parent_task:
-			parent = frappe.get_doc("Task", self.parent_task)
-			if self.name not in [row.task for row in parent.depends_on]:
-				parent.append(
-					"depends_on", {"doctype": "Task Depends On", "task": self.name, "subject": self.subject}
-				)
-				parent.save()
-
-	def on_trash(self):
-		if check_if_child_exists(self.name):
-			throw(_("Child Task exists for this Task. You can not delete this Task."))
-
-		self.update_nsm_model()
-
-	def after_delete(self):
-		self.update_project()
-
-	def update_status(self):
-		if self.status not in ("Cancelled", "Completed") and self.exp_end_date:
-			from datetime import datetime
-
-			if self.exp_end_date < datetime.now().date():
-				self.db_set("status", "Overdue", update_modified=False)
-				self.update_project()
-
-
-@frappe.whitelist()
-def append_users_to_project(doc, method):
-	if doc.assigned_to and doc.project:
-		if frappe.db.exists('Employee Group', doc.assigned_to):
-			employee_group = frappe.get_doc('Employee Group', doc.assigned_to)
 			for employee in employee_group.employee_list:
-				if employee.user_id:
-					add_project_user_if_not_exists(doc.project, employee.user_id)
-@frappe.whitelist()
-def set_task_status_to_hold(doc, method):
-	if doc.hold == 1:
-		frappe.db.set_value("Task", doc.name, "status", "Hold")
+				if employee.user_id and employee.user_id not in existing_users:
+					project_doc.append("users", {"user": employee.user_id})
 
-@frappe.whitelist()
-def update_expected_dates_in_task(doc):
-	if doc.doctype == "Task":
-		doc.exp_start_date = frappe.utils.today()
-		doc.exp_end_date = add_days(doc.exp_start_date, doc.duration)
-		doc.save()
-	frappe.db.commit()
+			if project_doc.is_dirty():
+				project_doc.save(ignore_permissions=True)
 
-def add_project_user_if_not_exists(project, user_id):
-	project_doc = frappe.get_doc('Project', project)
-	exists = False
-	for project_user in project_doc.users:
-		if project_user.user == user_id:
-			exists = True
-	if not exists:
-		project_doc.append('users', {
-			'user': user_id
-		})
-		project_doc.save()
+	def set_task_time_line(self):
+		if self.duration and self.exp_start_date:
+			self.db_set("exp_end_date", add_days(self.exp_start_date, self.duration), update_modified=False)
 
-@frappe.whitelist()
-def task_on_update(doc, method):
-	set_task_time_line(doc)
-	if doc.status == 'Completed':
-		if frappe.db.get_single_value("Compliance Settings", "enable_task_complete_notification_for_director"):
-			task_complete_notification_for_director(doc)
-		if doc.custom_is_payable:
-			create_journal_entry(doc)
-		if doc.project:
-			if frappe.db.exists('Project', doc.project):
-				project = frappe.get_doc ('Project', doc.project)
-				if project.status == 'Completed':
-					if not frappe.db.get_value("Sales Order", project.sales_order, "custom_is_rework"):
-						create_project_completion_todos(project.sales_order, project.name)
-					# send_project_completion_mail = frappe.db.get_value('Customer', project.customer, 'send_project_completion_mail')
-					# if send_project_completion_mail:
-					# 	email_id = frappe.db.get_value('Customer', project.customer, 'email_id')
-					# 	if email_id:
-					# 		project_complete_notification_for_customer(project, email_id)
-		# Check if this task is a dependency for other tasks
-		dependent_tasks = frappe.get_all('Task Depends On', filters={'task': doc.name}, fields=['parent'])
-		for dependent_task in dependent_tasks:
-			task = frappe.get_doc('Task', dependent_task.parent)
-			all_dependencies_completed = True
-			# Check if all dependent tasks are completed
-			for dependency in task.depends_on:
-				dependency_doc = frappe.get_doc('Task', dependency.task)
-				if dependency_doc.status != 'Completed':
-					all_dependencies_completed = False
-					break
-			# If all dependencies are completed, mark the dependent task as completed
-			if all_dependencies_completed and task.status != 'Completed':
-				task.status = 'Completed'
-				task.save()
+	def subtask_on_update(self):
+		if self.status == "Completed":
+			incomplete = frappe.db.exists(
+				"Task Document Item", {"parent": self.name, "is_completed": 0}
+			)
+			if incomplete:
+				frappe.throw(_("Please complete all documents before marking the task as complete"))
 
-@frappe.whitelist()
-def task_complete_notification_for_director(doc):
-	context = get_context(doc)
-	send_notification_to_roles(doc, 'Director', context, 'task_complete_notification_for_director')
+	def task_on_update(self):
+		if self.status != "Completed":
+			return
 
-@frappe.whitelist()
-def create_journal_entry(doc):
-	if doc.custom_payable_amount and doc.custom_mode_of_payment:
-		account = get_party_account('Customer', doc.customer, doc.company)
-		payment_account = get_mode_of_payment_info(doc.custom_mode_of_payment, doc.company)
-		default_account = payment_account[0]['default_account']
-		journal_entry = frappe.new_doc('Journal Entry')
-		journal_entry.voucher_type = 'Bank Entry'
-		journal_entry.cheque_no = doc.custom_reference_number
-		journal_entry.cheque_date = doc.custom_reference_date
-		journal_entry.user_remark = doc.custom_user_remark
-		journal_entry.posting_date = frappe.utils.today()
-		journal_entry.append('accounts', {
-			'account': account,
-			'party_type': 'Customer',
-			'party': doc.customer,
-			'project': doc.project,
-			'debit_in_account_currency': doc.custom_payable_amount
-		})
-		journal_entry.append('accounts', {
-			'account': default_account,
-			'project': doc.project,
-			'credit_in_account_currency': doc.custom_payable_amount
-		})
-		journal_entry.insert(ignore_permissions = True)
-		frappe.msgprint("Journal Entry is created Successfully", alert=True)
+		# Notify director
+		if frappe.db.get_single_value(
+			"Compliance Settings", "enable_task_complete_notification_for_director"
+		):
+			self.task_complete_notification_for_director()
 
-@frappe.whitelist()
-def project_complete_notification_for_customer(doc, email_id):
-	context = get_context(doc)
-	send_notification(doc, email_id, context, 'project_complete_notification_for_customer')
+		# Payable handling
+		if getattr(self, "custom_is_payable", None):
+			self.create_journal_entry()
 
-@frappe.whitelist()
-def set_task_time_line(doc):
-	if doc.duration and doc.exp_start_date:
-		exp_end_date = add_days(doc.exp_start_date, doc.duration)
-		doc.db_set('exp_end_date', exp_end_date, update_modified=False)
-		frappe.db.commit()
+		# Project completion logic
+		if self.project and frappe.db.exists("Project", self.project):
+			project = frappe.get_doc("Project", self.project)
+			if project.status == "Completed":
+				if project.sales_order and not frappe.db.get_value(
+					"Sales Order", project.sales_order, "custom_is_rework"
+				):
+					create_project_completion_todos(project.sales_order, project.name)
 
-@frappe.whitelist()
-def make_sales_invoice(doc, method):
-	# The sales order will be automatic on the on update of the project
-	if doc.status == 'Completed':
-		if frappe.db.exists('Project', doc.project):
-			project = frappe.get_doc ('Project',doc.project)
-			if project.status == 'Completed':
-				if frappe.db.exists('Compliance Sub Category', project.compliance_sub_category):
-					sub_category_doc = frappe.get_doc('Compliance Sub Category', project.compliance_sub_category)
-					if sub_category_doc.is_billable:
-						sales_order = frappe.db.exists('Sales Order', project.sales_order)
-						if not sales_order:
-							sales_order = frappe.db.exists("Sales Order", {"project":project.name})
-							if sales_order:
-								project.sales_order = sales_order
-								project.save(ignore_permissions=True)
-						if sales_order:
-							sales_order_status = frappe.db.get_value("Sales Order", sales_order, "workflow_state")
-							if sales_order_status == "In Progress":
-								if frappe.db.get_value("Sales Order", sales_order, "custom_is_rework"):
-									frappe.db.set_value("Sales Order", sales_order, "workflow_state", "Completed")
-								else:
-									frappe.db.set_value("Sales Order", sales_order, "workflow_state", "Proforma Invoice")
-							elif sales_order_status == "Pre-Invoice":
-								frappe.db.set_value("Sales Order", sales_order, "workflow_state", "Invoiced")
-						else:
-							payment_terms = None
-							rate = None
-							if frappe.db.exists('Compliance Agreement', project.compliance_agreement):
-								payment_terms = frappe.db.get_value('Compliance Agreement', project.compliance_agreement,'default_payment_terms_template')
-								rate = get_rate_from_compliance_agreement(project.compliance_agreement, project.compliance_sub_category)
-							rate = rate if rate else sub_category_doc.rate
-							create_sales_order(project, rate, sub_category_doc, payment_terms)
+		# Dependency check
+		dependent_tasks = frappe.get_all("Task Depends On", filters={"task": self.name}, pluck="parent")
+		if dependent_tasks:
+			for dep_task_name in dependent_tasks:
+				task = frappe.get_doc("Task", dep_task_name)
+				if all(frappe.db.get_value("Task", dep.task, "status") == "Completed" for dep in task.depends_on):
+					if task.status != "Completed":
+						task.db_set("status", "Completed")
 
-@frappe.whitelist()
-def create_sales_invoice(project, payment_terms, rate, sub_category_doc):
-	sales_invoice = frappe.new_doc('Sales Invoice')
-	sales_invoice.customer = project.customer
-	sales_invoice.posting_date = frappe.utils.today()
-	sales_invoice.project = project.name
-	sales_invoice.company = project.company
-	sub_category_income_account = get_company_income_account(project.company,sub_category_doc.name)
-	income_account = sub_category_income_account if sub_category_income_account else frappe.db.get_value('Company',project.company, 'default_income_account')
-
-	if payment_terms:
-		sales_invoice.default_payment_terms_template = payment_terms
-	sales_invoice.append('items', {
-		'item_code' : sub_category_doc.item_code,
-		'item_name' : sub_category_doc.sub_category,
-		'rate' : rate,
-		'qty' : 1,
-		'income_account' : income_account,
-		'description' : project.custom_project_service
-	})
-	sales_invoice.save(ignore_permissions=True)
-
-@frappe.whitelist()
-def create_sales_order(project, rate, sub_category_doc, payment_terms=None, submit=False):
-	"""method creates a new sales order
-
-	Args:
-		project (EmployeeProject): Document Object of Project DocType
-		payment_terms (str): Name of the Payment Terms Template
-		rate (float): Rate of the Item
-		sub_category_doc (ComplianceSubCategory): Document Object of Compliance Sub Category
-		submit (bool): True or False, to submit the sales order or not
-	"""
-	new_sales_order = frappe.new_doc("Sales Order")
-	new_sales_order.customer = project.customer
-	new_sales_order.posting_date = frappe.utils.today()
-	new_sales_order.delivery_date = frappe.utils.today()
-	new_sales_order.project = project.name
-	new_sales_order.company = project.company
-	if payment_terms:
-		new_sales_order.payment_terms_template = payment_terms
-	new_sales_order.append('items', {
-		'item_code' : sub_category_doc.item_code,
-		'item_name' : sub_category_doc.sub_category,
-		'rate' : rate,
-		'qty' : 1,
-		'description' : project.custom_project_service
-	})
-	new_sales_order.insert(ignore_permissions=True, ignore_mandatory=True)
-	new_sales_order.submit()
-	frappe.db.set_value("Project", project.name, "sales_order", new_sales_order.name)
-	frappe.msgprint("Sales Order {0} Created against {1}".format(new_sales_order.name, project.name), alert=True)
-
-@frappe.whitelist()
-def update_task_status(task_id, status, completed_by, completed_on):
-	# Load the task document from the database
-	task_doc = frappe.get_doc("Task", task_id)
-	task_doc.completed_on = frappe.utils.getdate(completed_on)
-	task_doc.status = status
-	task_doc.completed_by = completed_by
-	task_doc.save()
-	frappe.db.commit()
-	frappe.msgprint("Task Status has been set to {0}".format(status), alert=True)
-	return True
-
-@frappe.whitelist()
-def get_permission_query_conditions(user):
-
-	if not user:
-		user = frappe.session.user
-
-	user_roles = frappe.get_roles(user)
-	if "Administrator" in user_roles:
-		return None
-
-	if "Manager" in user_roles or "Executive" in user_roles:
-		conditions = """(tabTask._assign like '%{user}%')""" \
-			.format(user=user)
-		return conditions
-	else:
-		return None
-
-@frappe.whitelist()
-def get_rate_from_sales_order(sales_order, compliance_sub_category):
-	rate_result = frappe.db.sql(
-		"""
-		select rate
-		from `tabCompliance Category Details`
-		where parent=%s and compliance_sub_category=%s""",
-		(sales_order, compliance_sub_category),
-		as_dict=1,
+	def task_complete_notification_for_director(self):
+		context = get_context(self)
+		send_notification_to_roles(
+			self, "Director", context, "task_complete_notification_for_director"
 		)
-	if rate_result:
-		return rate_result[0].rate
 
-@frappe.whitelist()
-def get_rate_from_compliance_agreement(compliance_agreement, compliance_sub_category):
-	rate_result = frappe.db.sql(
-		"""
-		select rate
-		from `tabCompliance Category Details`
-		where parent=%s and compliance_sub_category=%s""",
-		(compliance_agreement, compliance_sub_category),
-		as_dict=1,
+	def create_journal_entry(self):
+		if self.custom_payable_amount and self.custom_mode_of_payment:
+			account = get_party_account("Customer", self.customer, self.company)
+			payment_account = get_mode_of_payment_info(self.custom_mode_of_payment, self.company)
+			default_account = payment_account[0]["default_account"]
+
+			journal_entry = frappe.new_doc("Journal Entry")
+			journal_entry.update(
+				{
+					"voucher_type": "Bank Entry",
+					"cheque_no": self.custom_reference_number,
+					"cheque_date": self.custom_reference_date,
+					"user_remark": self.custom_user_remark,
+					"posting_date": today(),
+				}
+			)
+			journal_entry.append(
+				"accounts",
+				{
+					"account": account,
+					"party_type": "Customer",
+					"party": self.customer,
+					"project": self.project,
+					"debit_in_account_currency": self.custom_payable_amount,
+				},
+			)
+			journal_entry.append(
+				"accounts",
+				{
+					"account": default_account,
+					"project": self.project,
+					"credit_in_account_currency": self.custom_payable_amount,
+				},
+			)
+			journal_entry.insert(ignore_permissions=True)
+			frappe.msgprint("Journal Entry is created Successfully", alert=True)
+
+	def make_sales_invoice(self):
+		if self.status != "Completed" or not self.project or not frappe.db.exists("Project", self.project):
+			return
+
+		project = frappe.get_doc("Project", self.project)
+		if project.status != "Completed" or not project.compliance_sub_category:
+			return
+
+		if frappe.db.exists("Compliance Sub Category", project.compliance_sub_category):
+			sub_category_doc = frappe.get_cached_doc(
+				"Compliance Sub Category", project.compliance_sub_category
+			)
+			if sub_category_doc.is_billable:
+				sales_order = (
+					project.sales_order
+					or frappe.db.get_value("Sales Order", {"project": project.name}, "name")
+				)
+
+				if sales_order:
+					project.db_set("sales_order", sales_order, update_modified=False)
+					sales_order_status, is_rework = frappe.db.get_value(
+						"Sales Order", sales_order, ["workflow_state", "custom_is_rework"]
+					)
+
+					if sales_order_status == "In Progress":
+						new_state = "Completed" if is_rework else "Proforma Invoice"
+						frappe.db.set_value("Sales Order", sales_order, "workflow_state", new_state)
+					elif sales_order_status == "Pre-Invoice":
+						frappe.db.set_value("Sales Order", sales_order, "workflow_state", "Invoiced")
+				else:
+					payment_terms, rate = None, None
+					if project.compliance_agreement and frappe.db.exists("Compliance Agreement", project.compliance_agreement):
+						payment_terms, rate = frappe.db.get_value(
+							"Compliance Agreement",
+							project.compliance_agreement,
+							["default_payment_terms_template", None],
+						)
+						rate = self.get_rate_from_compliance_agreement(
+							project.compliance_agreement, project.compliance_sub_category
+						) or sub_category_doc.rate
+					else:
+						rate = sub_category_doc.rate
+					self.create_sales_order(project, rate, sub_category_doc, payment_terms)
+
+	def create_sales_invoice(self, project, payment_terms, rate, sub_category_doc):
+		si = frappe.new_doc("Sales Invoice")
+		si.update(
+			{
+				"customer": project.customer,
+				"posting_date": today(),
+				"project": project.name,
+				"company": project.company,
+			}
 		)
-	if rate_result:
-		return rate_result[0].rate
+		if payment_terms:
+			si.default_payment_terms_template = payment_terms
 
-# Check for uncompleted documents on updation of task to completed
-@frappe.whitelist()
-def subtask_on_update(doc, event):
-	if doc.status == "Completed":
-		items = frappe.get_all("Task Document Item", filters={"parent": doc.name}, fields=["is_completed"])
-		if any(item.get("is_completed") == 0 for item in items):
-			frappe.throw(_("Please complete all documents before marking the task as complete"))
+		income_account = (
+			self.get_company_income_account(project.company, sub_category_doc.name)
+			or frappe.db.get_value("Company", project.company, "default_income_account")
+		)
 
-# Set series for task if it's template
-@frappe.whitelist()
-def autoname(doc, event):
-	if doc.is_template:
-		series = frappe.get_single("Compliance Settings").get("task_template_series")
-		if series:
-			doc.name = frappe.model.naming.make_autoname(series + '.#####')
+		si.append(
+			"items",
+			{
+				"item_code": sub_category_doc.item_code,
+				"item_name": sub_category_doc.sub_category,
+				"rate": rate,
+				"qty": 1,
+				"income_account": income_account,
+				"description": project.custom_project_service,
+			},
+		)
+		si.save(ignore_permissions=True)
+
+	def create_sales_order(self, project, rate, sub_category_doc, payment_terms=None, submit=False):
+		so = frappe.new_doc("Sales Order")
+		so.update(
+			{
+				"customer": project.customer,
+				"posting_date": today(),
+				"delivery_date": today(),
+				"project": project.name,
+				"company": project.company,
+			}
+		)
+		if payment_terms:
+			so.payment_terms_template = payment_terms
+		so.append(
+			"items",
+			{
+				"item_code": sub_category_doc.item_code,
+				"item_name": sub_category_doc.sub_category,
+				"rate": rate,
+				"qty": 1,
+				"description": project.custom_project_service,
+			},
+		)
+		so.insert(ignore_permissions=True, ignore_mandatory=True)
+		so.submit()
+		frappe.db.set_value("Project", project.name, "sales_order", so.name, update_modified=False)
+		frappe.msgprint(f"Sales Order {so.name} Created against {project.name}", alert=True)
+
+	def set_task_readiness_flow_on_creation(self):
+		if not self.compliance_sub_category:
+			return
+		compliance_subcategory = frappe.get_cached_doc("Compliance Sub Category", self.compliance_sub_category)
+		if not compliance_subcategory.project_template:
+			return
+
+		project_template = frappe.get_cached_doc("Project Template", compliance_subcategory.project_template)
+		if not project_template.enable_task_readiness_flow:
+			return
+
+		template_task_subjects = [task.subject for task in project_template.tasks]
+		if not template_task_subjects:
+			return
+
+		# Only first subject becomes "Ready"
+		if self.subject == template_task_subjects[0]:
+			earliest_task = frappe.db.get_value(
+				"Task",
+				{"project": self.project, "subject": self.subject},
+				"name",
+				order_by="creation asc",
+			)
+			status = "Ready" if earliest_task == self.name else "Not Ready"
 		else:
-			frappe.throw(_("Please set the Task Template Series in Compliance Settings"))
-	else:
-		pass
+			status = "Not Ready"
+		frappe.db.set_value("Task", self.name, "readiness_status", status, update_modified=False)
 
-# Set Income Account as per the Company Name
-@frappe.whitelist()
-def get_company_income_account(company, compliance_sub_category):
-	income_result = frappe.db.sql(
-		"""
-		select default_income_account
-		from `tabSub Category Account`
-		where parent=%s and company=%s""",
-		(compliance_sub_category, company),
-		as_dict=1,
+	def on_task_update(self):
+		if self.status != "Completed" or self.readiness_status != "Ready":
+			return
+
+		project = frappe.get_doc("Project", self.project)
+		if not project.compliance_sub_category:
+			return
+
+		compliance_subcategory = frappe.get_cached_doc("Compliance Sub Category", project.compliance_sub_category)
+		if not compliance_subcategory.project_template:
+			return
+
+		template_task_subjects = [task.subject for task in frappe.get_cached_doc("Project Template", compliance_subcategory.project_template).tasks]
+
+		try:
+			current_index = template_task_subjects.index(self.subject)
+			if current_index + 1 < len(template_task_subjects):
+				next_subject = template_task_subjects[current_index + 1]
+				next_task = frappe.db.get_value(
+					"Task",
+					{
+						"project": self.project,
+						"subject": next_subject,
+						"readiness_status": ["!=", "Ready"],
+						"status": ["not in", ["Completed", "Cancelled"]],
+					},
+					"name",
+					order_by="creation asc",
+				)
+				if next_task:
+					frappe.db.set_value("Task", next_task, "readiness_status", "Ready", update_modified=False)
+		except ValueError:
+			pass
+
+	# -------------------------
+	# Helpers
+	# -------------------------
+	def get_rate_from_compliance_agreement(self, compliance_agreement, compliance_sub_category):
+		return frappe.db.get_value(
+			"Compliance Category Details",
+			{"parent": compliance_agreement, "compliance_sub_category": compliance_sub_category},
+			"rate",
 		)
-	if income_result:
-		return income_result[0].default_income_account
 
-def set_task_readiness_flow_on_creation(doc, method=None):
-    if not doc.compliance_sub_category:
-        return
+	def get_company_income_account(self, company, compliance_sub_category):
+		return frappe.db.get_value(
+			"Sub Category Account",
+			{"parent": compliance_sub_category, "company": company},
+			"default_income_account",
+		)
 
-    compliance_subcategory = frappe.get_doc("Compliance Sub Category", doc.compliance_sub_category)
-    if not compliance_subcategory.project_template:
-        return
-
-    project_template = frappe.get_doc("Project Template", compliance_subcategory.project_template)
-    if not project_template.enable_task_readiness_flow:
-        return
-
-    # Fetch ordered task subjects from project template
-    template_task_subjects = [task.subject for task in project_template.tasks]
-
-    if not template_task_subjects:
-        return
-
-    # Check if subject matches the first one
-    if doc.subject == template_task_subjects[0]:
-        # Find the earliest task with this subject in this project
-        earliest_task = frappe.get_all(
-            "Task",
-            filters={
-                "project": doc.project,
-                "subject": doc.subject
-            },
-            fields=["name"],
-            order_by="creation asc",
-            limit=1
-        )
-
-        if earliest_task and earliest_task[0].name == doc.name:
-            frappe.db.set_value("Task", doc.name, "readiness_status", "Ready")
-        else:
-            frappe.db.set_value("Task", doc.name, "readiness_status", "Not Ready")
-    else:
-        # For all tasks not matching the first subject
-        frappe.db.set_value("Task", doc.name, "readiness_status", "Not Ready")
-
-
-
-def on_task_update(doc, method=None):
-    if doc.status != "Completed" or doc.readiness_status != "Ready":
-        return
-
-    project = frappe.get_doc("Project", doc.project)
-    if not project.compliance_sub_category:
-        return
-
-    compliance_subcategory = frappe.get_doc("Compliance Sub Category", project.compliance_sub_category)
-    if not compliance_subcategory.project_template:
-        return
-
-    project_template = frappe.get_doc("Project Template", compliance_subcategory.project_template)
-    template_task_subjects = [task.subject for task in project_template.tasks]
-
-    try:
-        current_index = template_task_subjects.index(doc.subject)
-        if current_index + 1 < len(template_task_subjects):
-            next_subject = template_task_subjects[current_index + 1]
-
-            next_task = frappe.get_all(
-                "Task",
-                filters={
-                    "project": doc.project,
-                    "subject": next_subject,
-                    "readiness_status": ["!=", "Ready"],
-                    "status": ["not in", ["Completed", "Cancelled"]]
-                },
-                fields=["name", "readiness_status"],
-                order_by="creation asc",
-                limit=1
-            )
-
-            if next_task:
-                frappe.db.set_value("Task", next_task[0].name, "readiness_status", "Ready")
-
-    except ValueError:
-        pass
+	def update_expected_dates_in_task(self):
+		if not self.expected_start_date and self.start_date:
+			self.expected_start_date = self.start_date
+		if not self.expected_end_date and self.end_date:
+			self.expected_end_date = self.end_date
+		self.save(ignore_permissions=True)
 
 @frappe.whitelist()
 def check_readiness_edit_permission(user):
@@ -677,3 +366,8 @@ def check_readiness_edit_permission(user):
     has_role = frappe.db.exists("Has Role", {"parent": user, "role": allowed_role})
 
     return True if has_role else False
+
+def get_permission_query_conditions(user):
+	if not user:
+		user = frappe.session.user
+	return f"(owner = '{user}' or _assign like '%{user}%')"
